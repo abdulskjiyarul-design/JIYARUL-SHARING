@@ -78,7 +78,7 @@ jobs:
               c = WebViewController()
                 ..setJavaScriptMode(JavaScriptMode.unrestricted)
                 ..setBackgroundColor(const Color(0xFF0B141A))
-                ..setOnPlatformPermissionRequest((r) => r.grant())
+            
                 ..addJavaScriptChannel('Native', onMessageReceived: (m) {
                   final d = jsonDecode(m.message);
                   if (d['cmd'] == 'share') {
