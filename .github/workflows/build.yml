@@ -3,23 +3,30 @@ on:
   workflow_dispatch:
     inputs:
       server_url:
-        description: 'Render server link (https://xxxx.onrender.com)'
-        required: true
+        description: 'Server link'
+        required: false
+        default: 'https://jiyarul-sharing.onrender.com'
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     env:
-      SERVER_URL: ${{ github.event.inputs.server_url }}
+      SERVER_URL: ${{ github.event.inputs.server_url || 'https://jiyarul-sharing.onrender.com' }}
     steps:
       - uses: actions/setup-java@v4
-        with: {distribution: temurin, java-version: '17'}
+        with:
+          distribution: temurin
+          java-version: '17'
       - uses: subosito/flutter-action@v2
-        with: {channel: stable}
-      - name: Build
+        with:
+          channel: stable
+      - name: Create Flutter project
         run: |
-          SERVER="${SERVER_URL%/}"
+          flutter --version
           flutter create --platforms=android --org com.jiyarul --project-name jiyarul app
-          curl -sSf --retry 8 --retry-delay 10 --retry-all-errors -m 90 "$SERVER/icon-512.png" -o icon.png
+          curl -sS --retry 6 --retry-delay 10 --retry-all-errors -m 90 "${SERVER_URL%/}/icon-512.png" -o icon.png || echo "icon download failed, using fallback"
+      - name: Write app files
+        run: |
           cat > app/pubspec.yaml <<'EOF_PUB'
           name: jiyarul
           description: Jiyarul chat
@@ -30,8 +37,8 @@ jobs:
           dependencies:
             flutter:
               sdk: flutter
-            webview_flutter: ^4.9.0
-            webview_flutter_android: ^3.16.0
+            webview_flutter: ^4.10.0
+            webview_flutter_android: any
             flutter_webrtc: ^0.12.0
             socket_io_client: ^2.0.3+1
             permission_handler: ^11.3.1
@@ -53,7 +60,7 @@ jobs:
           import 'package:webview_flutter_android/webview_flutter_android.dart';
 
           const _s = String.fromEnvironment('SERVER');
-          final server = _s.isEmpty ? 'https://jiyarul-server.onrender.com' : _s;
+          final server = _s.isEmpty ? 'https://jiyarul-sharing.onrender.com' : _s;
           void main() => runApp(const MaterialApp(debugShowCheckedModeBanner: false, home: Home()));
 
           class Home extends StatefulWidget {
@@ -78,7 +85,6 @@ jobs:
               c = WebViewController()
                 ..setJavaScriptMode(JavaScriptMode.unrestricted)
                 ..setBackgroundColor(const Color(0xFF0B141A))
-            
                 ..addJavaScriptChannel('Native', onMessageReceived: (m) {
                   final d = jsonDecode(m.message);
                   if (d['cmd'] == 'share') {
@@ -90,6 +96,7 @@ jobs:
                 ..loadRequest(Uri.parse(server));
               final a = c.platform;
               if (a is AndroidWebViewController) {
+                a.setOnPlatformPermissionRequest((r) => r.grant());
                 a.setMediaPlaybackRequiresUserGesture(false);
                 a.setOnShowFileSelector((p) async {
                   final r = await FilePicker.platform.pickFiles(allowMultiple: true);
@@ -182,25 +189,68 @@ jobs:
           }
           EOF_DART
           cat > patch.py <<'EOF_PY'
-          import os
-          from PIL import Image
+          import os,re,sys
+          from PIL import Image,ImageDraw
+          # --- AndroidManifest ---
           p='app/android/app/src/main/AndroidManifest.xml'
           s=open(p).read()
           if 'xmlns:tools' not in s: s=s.replace('<manifest ','<manifest xmlns:tools="http://schemas.android.com/tools" ',1)
-          perms=''.join(f'<uses-permission android:name="android.permission.{x}"/>' for x in ['INTERNET','CAMERA','RECORD_AUDIO','MODIFY_AUDIO_SETTINGS','WAKE_LOCK','FOREGROUND_SERVICE','FOREGROUND_SERVICE_MEDIA_PROJECTION','POST_NOTIFICATIONS','REQUEST_IGNORE_BATTERY_OPTIMIZATIONS','READ_MEDIA_IMAGES','READ_MEDIA_VIDEO'])
+          names=['INTERNET','CAMERA','RECORD_AUDIO','MODIFY_AUDIO_SETTINGS','WAKE_LOCK','FOREGROUND_SERVICE','FOREGROUND_SERVICE_MEDIA_PROJECTION','POST_NOTIFICATIONS']
+          perms=''.join('<uses-permission android:name="android.permission.%s"/>'%x for x in names)
           svc='<service android:name="de.julianassmann.flutter_background.IsolateHolderService" android:enabled="true" android:exported="false" android:foregroundServiceType="mediaProjection" tools:replace="android:foregroundServiceType"/>'
           s=s.replace('<application',perms+'<application',1).replace('</application>',svc+'</application>',1)
-          import re; s=re.sub(r'android:label="[^"]*"','android:label="Jiyarul"',s,1)
+          s=re.sub(r'android:label="[^"]*"','android:label="Jiyarul"',s,1)
           open(p,'w').write(s)
+          # --- Gradle: compileSdk 36, minSdk 24 (Kotlin DSL + Groovy) ---
+          done=0
+          for f in ['app/android/app/build.gradle.kts','app/android/app/build.gradle']:
+              if not os.path.exists(f): continue
+              t=open(f).read()
+              t=re.sub(r'compileSdk\s*=\s*flutter\.compileSdkVersion','compileSdk = 36',t)
+              t=re.sub(r'compileSdkVersion\s+flutter\.compileSdkVersion','compileSdkVersion 36',t)
+              t=re.sub(r'minSdk\s*=\s*flutter\.minSdkVersion','minSdk = 24',t)
+              t=re.sub(r'minSdkVersion\s+flutter\.minSdkVersion','minSdkVersion 24',t)
+              open(f,'w').write(t); done+=1
+              print(f); [print('  ',l.strip()) for l in t.splitlines() if re.search(r'compileSdk|minSdk',l)]
+              if not re.search(r'compileSdk(Version)?\s*=?\s*36',t) or not re.search(r'minSdk(Version)?\s*=?\s*24',t): sys.exit('GRADLE PATCH FAILED: '+f)
+          if not done: sys.exit('no gradle file found')
+          # --- Icon ---
+          if not os.path.exists('icon.png'):
+              im=Image.new('RGBA',(512,512),(11,20,26,255)); d=ImageDraw.Draw(im)
+              d.rounded_rectangle((150,90,230,330),20,fill=(0,168,132,255)); d.pieslice((90,230,330,440),0,180,fill=(0,168,132,255))
+              im.save('icon.png')
           im=Image.open('icon.png').convert('RGBA')
           for d,z in {'mdpi':48,'hdpi':72,'xhdpi':96,'xxhdpi':144,'xxxhdpi':192}.items():
-              im.resize((z,z)).save(f'app/android/app/src/main/res/mipmap-{d}/ic_launcher.png')
+              im.resize((z,z)).save('app/android/app/src/main/res/mipmap-%s/ic_launcher.png'%d)
           EOF_PY
+          cat > patch_plugins.py <<'EOF_PL'
+          import glob,os,re
+          root=os.environ.get('PUB_CACHE',os.path.expanduser('~/.pub-cache'))
+          n=0
+          for g in glob.glob(root+'/hosted/pub.dev/*/android/build.gradle')+glob.glob(root+'/hosted/pub.dev/*/android/build.gradle.kts'):
+              t=open(g).read()
+              if re.search(r'\bnamespace\b',t): continue
+              mf=os.path.join(os.path.dirname(g),'src/main/AndroidManifest.xml')
+              if not os.path.exists(mf): continue
+              m=re.search(r'package="([^"]+)"',open(mf).read())
+              if not m: continue
+              t=re.sub(r'android\s*\{',lambda x:x.group(0)+'\n    namespace = "%s"'%m.group(1),t,1)
+              open(g,'w').write(t); n+=1; print('namespace added:',g)
+          print('plugins patched:',n)
+          EOF_PL
+      - name: Patch Android (manifest, compileSdk 36, minSdk 24, icon)
+        run: |
           pip install pillow
           python3 patch.py
-          sed -i 's/flutter.minSdkVersion/24/' app/android/app/build.gradle*
-          sed -i 's/flutter.compileSdkVersion/36/' app/android/app/build.gradle*
-          cd app && flutter pub get && flutter build apk --release --dart-define=SERVER="$SERVER"
+          printf '\nandroid.suppressUnsupportedCompileSdk=36\nkotlin.jvm.target.validation.mode=warning\n' >> app/android/gradle.properties
+      - name: Get packages and patch plugins
+        run: |
+          cd app && flutter pub get && cd ..
+          python3 patch_plugins.py
+      - name: Build release APK
+        run: |
+          cd app
+          flutter build apk --release --dart-define=SERVER="${SERVER_URL%/}"
       - uses: actions/upload-artifact@v4
         with:
           name: Jiyarul-apk
